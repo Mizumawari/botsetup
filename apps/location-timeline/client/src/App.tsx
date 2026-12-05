@@ -1,8 +1,11 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { SafeAreaTopScrim } from "@hatch/space-sdk/client";
+import { actionFields } from "@hatch/space-sdk/fields" with { type: "macro" };
+import type { Actions } from "../../server/src/actions";
 import { api, type ApiResponse } from "./api";
 import { mountPlaceListMap } from "./map_helpers.mjs";
+import { StayPillars3D, type PillarPlace } from "./Pillars3D";
 import {
 jstDateOf,
 parseTimelineExport,
@@ -11,6 +14,19 @@ type ParseResult,
 
 type DayData = ApiResponse<typeof api, "getDay">;
 type DaySegment = DayData["segments"][number];
+type StatusData = ApiResponse<typeof api, "getStatus">;
+type DayQuality = ApiResponse<typeof api, "listDays">["days"][number]["quality"];
+type PlaceHistoryData = ApiResponse<typeof api, "getPlaceHistory">;
+type YearHeatData = ApiResponse<typeof api, "getYearHeatmap">;
+
+const FIELDS = actionFields<typeof Actions>();
+
+const QUALITY_LABELS: Record<DayQuality, string> = {
+  complete: "記録がそろっている日",
+  partial: "記録が一部の日",
+  missing: "ポイント記録がない日",
+  backfilled: "取り込みで埋まった日",
+};
 
 const ACTIVITY_LABELS: Record<string, string> = {
   WALKING: "徒歩",
@@ -126,6 +142,881 @@ function monthLabel(month: string): string {
 function activityLabel(type: string | null): string {
   if (!type) return "移動";
   return ACTIVITY_LABELS[type] ?? "移動";
+}
+
+function fmtElapsed(iso: string, nowMs: number): string {
+  const minutes = Math.max(0, Math.floor((nowMs - Date.parse(iso)) / 60000));
+  if (minutes < 1) return "たった今";
+  if (minutes < 60) return `${minutes}分前`;
+  const hours = Math.floor(minutes / 60);
+  if (hours < 24) {
+    const rest = minutes % 60;
+    return rest === 0 ? `${hours}時間前` : `${hours}時間${rest}分前`;
+  }
+  const days = Math.floor(hours / 24);
+  const restH = hours % 24;
+  return restH === 0 ? `${days}日前` : `${days}日${restH}時間前`;
+}
+
+const ATTEMPT_RESULT_LABELS: Record<string, string> = {
+  ok: "成功",
+  no_location: "位置が取れなかった",
+  stale: "古い位置しか返らなかった",
+  error: "エラー",
+};
+
+// Shared palette for place categories (day dial, year heatmap, 3D pillars).
+const CATEGORY_COLORS = [
+  "#b3402a",
+  "#2f6f9f",
+  "#3d9970",
+  "#c98a1e",
+  "#7a5ba6",
+  "#4a7a8c",
+];
+const OTHER_COLOR = "#98a0a8";
+const MOVE_COLOR = "#5b84b8";
+
+function categoryColor(name: string, orderedNames: string[]): string {
+  if (name === "移動") return MOVE_COLOR;
+  if (name === "その他") return OTHER_COLOR;
+  const idx = orderedNames.indexOf(name);
+  return (
+    CATEGORY_COLORS[(idx >= 0 ? idx : 0) % CATEGORY_COLORS.length] ??
+    OTHER_COLOR
+  );
+}
+
+/** 「8か月ぶり」のような再訪の間隔表現。 */
+function gapLabel(gapDays: number): string {
+  if (gapDays <= 1) return "前日から続けて";
+  if (gapDays < 30) return `${gapDays}日ぶり`;
+  if (gapDays < 365) {
+    return `${Math.max(1, Math.round(gapDays / 30.44))}か月ぶり`;
+  }
+  const years = Math.round((gapDays / 365.25) * 10) / 10;
+  return `${Number.isInteger(years) ? years.toFixed(0) : years}年ぶり`;
+}
+
+function polarPoint(
+  cx: number,
+  cy: number,
+  r: number,
+  deg: number,
+): [number, number] {
+  const rad = (deg * Math.PI) / 180;
+  return [cx + r * Math.cos(rad), cy + r * Math.sin(rad)];
+}
+
+function wedgePath(
+  cx: number,
+  cy: number,
+  rOuter: number,
+  rInner: number,
+  a0: number,
+  a1: number,
+): string {
+  const [x0, y0] = polarPoint(cx, cy, rOuter, a0);
+  const [x1, y1] = polarPoint(cx, cy, rOuter, a1);
+  const [x2, y2] = polarPoint(cx, cy, rInner, a1);
+  const [x3, y3] = polarPoint(cx, cy, rInner, a0);
+  return `M ${x0.toFixed(1)} ${y0.toFixed(1)} A ${rOuter} ${rOuter} 0 0 1 ${x1.toFixed(1)} ${y1.toFixed(1)} L ${x2.toFixed(1)} ${y2.toFixed(1)} A ${rInner} ${rInner} 0 0 0 ${x3.toFixed(1)} ${y3.toFixed(1)} Z`;
+}
+
+function StatusBand({ status }: { status: StatusData }) {
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  useEffect(() => {
+    const timer = setInterval(() => setNowMs(Date.now()), 60_000);
+    return () => clearInterval(timer);
+  }, []);
+
+  const ageMs = status.lastPointAt
+    ? nowMs - Date.parse(status.lastPointAt)
+    : null;
+  const danger =
+    (ageMs !== null && ageMs > 6 * 60 * 60 * 1000) ||
+    status.consecutiveFailures >= 3;
+  const warn = !danger && ageMs !== null && ageMs > 2 * 60 * 60 * 1000;
+  const level = danger ? "danger" : warn ? "warn" : "ok";
+  const lastGap = status.recentGaps[status.recentGaps.length - 1];
+
+  return (
+    <section
+      aria-label="位置取得の状態"
+      className={`status-band status-band--${level} rounded-[var(--radius)] border px-4 py-3`}
+    >
+      <p className="text-sm font-medium leading-relaxed">
+        {status.lastPointAt ? (
+          <>
+            最終取得 {fmtTime(status.lastPointAt)}（
+            {fmtElapsed(status.lastPointAt, nowMs)}）
+            {status.lastPointSource === "import" && "・取り込み分"}
+            {" ・ "}今日 {status.todayPoints}/{status.todayExpected}点
+          </>
+        ) : (
+          "まだ位置の記録がありません"
+        )}
+      </p>
+      <p className="mt-0.5 text-xs leading-relaxed text-[var(--dim)]">
+        {status.lastAttempt ? (
+          <>
+            最後の取得試行 {fmtTime(status.lastAttempt.attemptedAt)}：
+            {ATTEMPT_RESULT_LABELS[status.lastAttempt.result] ??
+              status.lastAttempt.result}
+            {status.lastAttempt.error && `（${status.lastAttempt.error}）`}
+            {status.consecutiveFailures > 0 &&
+              ` ・ ${status.consecutiveFailures}回連続で失敗中`}
+          </>
+        ) : (
+          "取得試行の記録はまだありません"
+        )}
+        {lastGap &&
+          ` ・ 直近の欠落：${monthDayFmt.format(new Date(lastGap.startAt))} ${fmtTime(lastGap.startAt)}〜${monthDayFmt.format(new Date(lastGap.endAt))} ${fmtTime(lastGap.endAt)}（${lastGap.hours}時間）`}
+      </p>
+    </section>
+  );
+}
+
+function HourStrip({ hours }: { hours: DayData["hours"] }) {
+  const okCount = hours.filter((h) => h.status === "ok").length;
+  const failCount = hours.filter((h) => h.status === "fail").length;
+  return (
+    <div>
+      <div
+        className="flex gap-[3px]"
+        role="img"
+        aria-label={`0時から23時までの取得状況：取得できた時間 ${okCount}、失敗 ${failCount}、記録なし ${hours.length - okCount - failCount - hours.filter((h) => h.status === "future").length}`}
+      >
+        {hours.map((h) => (
+          <span
+            key={h.hour}
+            title={`${h.hour}時：${
+              h.status === "ok"
+                ? "取得できた"
+                : h.status === "fail"
+                  ? "失敗"
+                  : h.status === "future"
+                    ? "これから"
+                    : "記録なし"
+            }`}
+            className={`flex h-6 flex-1 items-center justify-center rounded-[4px] text-[11px] leading-none ${
+              h.status === "ok"
+                ? "bg-[var(--accent)] text-white"
+                : h.status === "fail"
+                  ? "border border-[var(--accent)] font-semibold text-[var(--accent)]"
+                  : h.status === "future"
+                    ? "border border-dashed border-[var(--border)] opacity-50"
+                    : "border border-[var(--border)]"
+            }`}
+          >
+            {h.status === "fail" ? "×" : ""}
+          </span>
+        ))}
+      </div>
+      <div className="mt-1 flex justify-between text-[10px] text-[var(--dim)]">
+        <span>0時</span>
+        <span>6時</span>
+        <span>12時</span>
+        <span>18時</span>
+        <span>23時</span>
+      </div>
+      <p className="mt-1 text-[11px] text-[var(--dim)]">
+        塗り＝取得できた時間、×＝取得を試みて失敗、空白＝記録なし
+      </p>
+    </div>
+  );
+}
+
+function QualityDot({
+  quality,
+  selected,
+}: {
+  quality: DayQuality;
+  selected?: boolean;
+}) {
+  return (
+    <span
+      aria-hidden
+      title={QUALITY_LABELS[quality]}
+      className={`qdot qdot--${quality} mt-0.5 inline-block h-1.5 w-1.5 shrink-0 rounded-full ${
+        selected ? "qdot--selected" : ""
+      }`}
+    />
+  );
+}
+
+function YearAgoCard({
+  date,
+  onOpen,
+}: {
+  date: string;
+  onOpen: (date: string) => void;
+}) {
+  const yearAgo = useQuery({
+    queryKey: ["yearAgo", date],
+    queryFn: () => api.getYearAgo({ date }),
+  });
+  const data = yearAgo.data;
+  if (!data || !data.hasData) return null;
+  const first = data.stays[0];
+  return (
+    <section aria-label="去年の今日" className="mt-5">
+      <button
+        type="button"
+        onClick={() => onOpen(data.date)}
+        className="flex w-full items-center gap-3 rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] px-4 py-3 text-left"
+      >
+        {data.photo && (
+          <img
+            src={data.photo.url}
+            alt={data.photo.caption ?? "去年の今日の写真"}
+            loading="lazy"
+            className="h-12 w-12 shrink-0 rounded-lg border border-[var(--border)] object-cover"
+          />
+        )}
+        <span className="min-w-0">
+          <span className="block text-xs text-[var(--dim)]">
+            去年の今日（{data.date.slice(0, 4)}年
+            {Number(data.date.slice(5, 7))}月{Number(data.date.slice(8))}日）
+          </span>
+          <span className="block truncate text-sm font-medium">
+            {first
+              ? `${first.name} ${fmtTime(first.startAt)}〜${fmtTime(first.endAt)}`
+              : "記録のある日でした"}
+            {data.stays.length > 1 && ` ほか${data.stays.length - 1}件の滞在`}
+          </span>
+        </span>
+      </button>
+    </section>
+  );
+}
+
+interface DialCell {
+  label: string;
+  color: string;
+  provisional: boolean;
+  empty: boolean;
+}
+
+function DayDial({ day, date }: { day: DayData; date: string }) {
+  const [mode, setMode] = useState<"place" | "kind">("place");
+  const [selectedHour, setSelectedHour] = useState<number | null>(null);
+
+  const { cells, topNames } = useMemo(() => {
+    const dayStartMs = Date.parse(`${date}T00:00:00+09:00`);
+    const nameMinutes = new Map<string, number>();
+    for (const seg of day.segments) {
+      if (seg.kind !== "stay" || seg.source === "provisional") continue;
+      const name = seg.placeName ?? seg.address ?? "その他";
+      nameMinutes.set(
+        name,
+        (nameMinutes.get(name) ?? 0) +
+          (Date.parse(seg.endAt) - Date.parse(seg.startAt)) / 60000,
+      );
+    }
+    const tops = [...nameMinutes.entries()]
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, 4)
+      .map(([name]) => name);
+    const built: DialCell[] = [];
+    for (let h = 0; h < 24; h++) {
+      const hStart = dayStartMs + h * 3600000;
+      const hEnd = hStart + 3600000;
+      let best: { seg: DaySegment; overlap: number } | null = null;
+      for (const seg of day.segments) {
+        const overlap =
+          Math.min(Date.parse(seg.endAt), hEnd) -
+          Math.max(Date.parse(seg.startAt), hStart);
+        if (overlap > 0 && (!best || overlap > best.overlap)) {
+          best = { seg, overlap };
+        }
+      }
+      if (!best) {
+        built.push({
+          label: "記録なし",
+          color: "transparent",
+          provisional: false,
+          empty: true,
+        });
+        continue;
+      }
+      const seg = best.seg;
+      const provisional = seg.source === "provisional";
+      if (mode === "kind") {
+        built.push({
+          label: seg.kind === "move" ? "移動" : "滞在",
+          color: seg.kind === "move" ? MOVE_COLOR : CATEGORY_COLORS[0]!,
+          provisional,
+          empty: false,
+        });
+      } else if (seg.kind === "move") {
+        built.push({
+          label: "移動",
+          color: MOVE_COLOR,
+          provisional: false,
+          empty: false,
+        });
+      } else {
+        const name = seg.placeName ?? seg.address ?? "その他";
+        const label = tops.includes(name) ? name : "その他";
+        built.push({
+          label,
+          color: categoryColor(label, tops),
+          provisional,
+          empty: false,
+        });
+      }
+    }
+    return { cells: built, topNames: tops };
+  }, [day, date, mode]);
+
+  const hourSegments = useMemo(() => {
+    if (selectedHour === null) return [];
+    const dayStartMs = Date.parse(`${date}T00:00:00+09:00`);
+    const hStart = dayStartMs + selectedHour * 3600000;
+    const hEnd = hStart + 3600000;
+    return day.segments.filter(
+      (seg) =>
+        Date.parse(seg.startAt) < hEnd && Date.parse(seg.endAt) > hStart,
+    );
+  }, [day, date, selectedHour]);
+
+  const hourPointCount = useMemo(() => {
+    if (selectedHour === null) return 0;
+    const dayStartMs = Date.parse(`${date}T00:00:00+09:00`);
+    const hStart = dayStartMs + selectedHour * 3600000;
+    const hEnd = hStart + 3600000;
+    return day.points.filter((p) => {
+      const t = Date.parse(p.capturedAt);
+      return t >= hStart && t < hEnd;
+    }).length;
+  }, [day, date, selectedHour]);
+
+  const legend =
+    mode === "place"
+      ? [
+          ...topNames.map((name) => ({
+            name,
+            color: categoryColor(name, topNames),
+          })),
+          { name: "その他", color: OTHER_COLOR },
+          { name: "移動", color: MOVE_COLOR },
+        ]
+      : [
+          { name: "滞在", color: CATEGORY_COLORS[0]! },
+          { name: "移動", color: MOVE_COLOR },
+        ];
+
+  return (
+    <div>
+      <div className="flex items-center gap-2">
+        <div
+          className="flex rounded-full border border-[var(--border)] bg-[var(--surface)] p-1"
+          role="group"
+          aria-label="文字盤の色分け"
+        >
+          {(
+            [
+              { key: "place", label: "場所別" },
+              { key: "kind", label: "滞在・移動別" },
+            ] as const
+          ).map((t) => (
+            <button
+              key={t.key}
+              type="button"
+              aria-pressed={mode === t.key}
+              onClick={() => setMode(t.key)}
+              className={`min-h-8 rounded-full px-3 text-xs font-medium ${
+                mode === t.key
+                  ? "bg-[var(--accent)] text-white"
+                  : "text-[var(--dim)]"
+              }`}
+            >
+              {t.label}
+            </button>
+          ))}
+        </div>
+        <p className="text-xs text-[var(--dim)]">
+          区画をタップすると、その時間のメモと写真が出ます
+        </p>
+      </div>
+
+      <div className="mx-auto mt-3 w-full max-w-[340px]">
+        <svg
+          viewBox="0 0 220 220"
+          className="w-full"
+          role="group"
+          aria-label="24時間の文字盤"
+        >
+          {cells.map((cell, h) => {
+            const a0 = -90 + h * 15 + 0.9;
+            const a1 = -90 + (h + 1) * 15 - 0.9;
+            const selected = selectedHour === h;
+            return (
+              <path
+                key={h}
+                d={wedgePath(110, 110, 100, 60, a0, a1)}
+                fill={cell.color}
+                fillOpacity={cell.provisional ? 0.4 : cell.empty ? 0 : 0.92}
+                stroke={
+                  selected
+                    ? "var(--text)"
+                    : cell.empty
+                      ? "var(--border)"
+                      : "var(--surface)"
+                }
+                strokeWidth={selected ? 2.4 : 1}
+                strokeDasharray={cell.provisional ? "4 3" : undefined}
+                role="button"
+                tabIndex={0}
+                aria-label={`${h}時台：${cell.label}${cell.provisional ? "（確定前の記録）" : ""}`}
+                aria-pressed={selected}
+                className="cursor-pointer"
+                onClick={() => setSelectedHour(selected ? null : h)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" || e.key === " ") {
+                    e.preventDefault();
+                    setSelectedHour(selected ? null : h);
+                  }
+                }}
+              />
+            );
+          })}
+          {([0, 6, 12, 18] as const).map((h) => {
+            const [x, y] = polarPoint(110, 110, 46, -90 + h * 15 + 7.5);
+            return (
+              <text
+                key={h}
+                x={x}
+                y={y}
+                textAnchor="middle"
+                dominantBaseline="middle"
+                fontSize="13"
+                fill="var(--dim)"
+              >
+                {h}
+              </text>
+            );
+          })}
+          <text
+            x={110}
+            y={104}
+            textAnchor="middle"
+            fontSize="12"
+            fill="var(--dim)"
+          >
+            {selectedHour === null ? "24時間" : `${selectedHour}時台`}
+          </text>
+          <text
+            x={110}
+            y={122}
+            textAnchor="middle"
+            fontSize="11"
+            fill="var(--dim)"
+          >
+            {selectedHour === null
+              ? ""
+              : (cells[selectedHour]?.label ?? "")}
+          </text>
+        </svg>
+      </div>
+
+      <ul className="mt-2 flex flex-wrap justify-center gap-x-4 gap-y-1">
+        {legend.map((item) => (
+          <li
+            key={item.name}
+            className="flex items-center gap-1.5 text-xs text-[var(--dim)]"
+          >
+            <span
+              aria-hidden
+              className="inline-block h-3 w-3 rounded-sm"
+              style={{ background: item.color }}
+            />
+            {item.name}
+          </li>
+        ))}
+        <li className="flex items-center gap-1.5 text-xs text-[var(--dim)]">
+          <span
+            aria-hidden
+            className="inline-block h-3 w-3 rounded-sm border border-dashed border-[var(--dim)]"
+          />
+          薄い・破線＝確定前の記録
+        </li>
+      </ul>
+      <p className="mt-2 text-center text-[11px] leading-relaxed text-[var(--dim)]">
+        色は記録された滞在・移動がその時間を占めた分だけ塗っています。記録のない時間は空白で、点と点の間をつないで道らしく見せることはしていません。
+      </p>
+
+      {selectedHour !== null && (
+        <div className="mt-4 rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] px-4 py-3">
+          <p className="text-sm font-medium">
+            {selectedHour}時台
+            <span className="ml-2 text-xs font-normal text-[var(--dim)]">
+              記録ポイント {hourPointCount} 件
+            </span>
+          </p>
+          {hourSegments.length === 0 ? (
+            <p className="mt-1 text-sm text-[var(--dim)]">
+              この時間の記録はありません。
+            </p>
+          ) : (
+            <ul className="mt-2 space-y-3">
+              {hourSegments.map((seg) => (
+                <li key={seg.id}>
+                  <p className="text-sm">
+                    <span className="font-medium">
+                      {seg.kind === "stay"
+                        ? (seg.placeName ?? seg.address ?? "滞在")
+                        : activityLabel(seg.activityType)}
+                    </span>
+                    <span className="text-[var(--dim)]">
+                      {" "}
+                      ・ {fmtTime(seg.startAt)} 〜 {fmtTime(seg.endAt)}
+                      {seg.source === "provisional" && " ・ 確定前"}
+                    </span>
+                  </p>
+                  {seg.notes.map((note) => (
+                    <p
+                      key={note.id}
+                      className="mt-1 font-serif text-sm leading-relaxed"
+                    >
+                      {note.text}
+                    </p>
+                  ))}
+                  {seg.photos.length > 0 && (
+                    <div className="mt-2 flex flex-wrap gap-2">
+                      {seg.photos.map((photo) => (
+                        <a
+                          key={photo.id}
+                          href={photo.url}
+                          target="_blank"
+                          rel="noreferrer"
+                        >
+                          <img
+                            src={photo.url}
+                            alt={photo.caption ?? "この時間の写真"}
+                            loading="lazy"
+                            className="h-16 w-16 rounded-lg border border-[var(--border)] object-cover"
+                          />
+                        </a>
+                      ))}
+                    </div>
+                  )}
+                </li>
+              ))}
+            </ul>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function YearHeatmap({
+  year,
+  onOpenDay,
+}: {
+  year: number;
+  onOpenDay: (date: string) => void;
+}) {
+  const heat = useQuery({
+    queryKey: ["yearHeatmap", year],
+    queryFn: () => api.getYearHeatmap({ year }),
+  });
+  if (heat.isPending) {
+    return (
+      <p className="py-10 text-center text-sm text-[var(--dim)]">
+        読み込んでいます…
+      </p>
+    );
+  }
+  if (heat.error || !heat.data) {
+    return (
+      <p className="py-10 text-center text-sm text-[var(--dim)]">
+        読み込みに失敗しました。
+        <button
+          type="button"
+          onClick={() => void heat.refetch()}
+          className="ml-2 underline"
+        >
+          もう一度試す
+        </button>
+      </p>
+    );
+  }
+  const data: YearHeatData = heat.data;
+  if (data.days.length === 0) {
+    return (
+      <div className="mt-6 rounded-[var(--radius)] border border-dashed border-[var(--border)] px-5 py-10 text-center">
+        <p className="text-sm leading-relaxed text-[var(--dim)]">
+          この年の記録はまだありません。
+        </p>
+      </div>
+    );
+  }
+  const byDate = new Map(data.days.map((d) => [d.date, d]));
+  const rows: { date: string; cells: (string | null)[] }[] = [];
+  const cursor = new Date(Date.UTC(year, 0, 1));
+  while (cursor.getUTCFullYear() === year) {
+    const ds = cursor.toISOString().slice(0, 10);
+    const found = byDate.get(ds);
+    rows.push({
+      date: ds,
+      cells: found ? found.cells : Array<string | null>(24).fill(null),
+    });
+    cursor.setUTCDate(cursor.getUTCDate() + 1);
+  }
+  return (
+    <div>
+      <ul className="flex flex-wrap gap-x-4 gap-y-1">
+        {data.categories.map((cat) => (
+          <li
+            key={cat}
+            className="flex items-center gap-1.5 text-xs text-[var(--dim)]"
+          >
+            <span
+              aria-hidden
+              className="inline-block h-3 w-3 rounded-sm"
+              style={{ background: categoryColor(cat, data.categories) }}
+            />
+            {cat}
+          </li>
+        ))}
+        <li className="flex items-center gap-1.5 text-xs text-[var(--dim)]">
+          <span
+            aria-hidden
+            className="inline-block h-3 w-3 rounded-sm border border-[var(--border)]"
+          />
+          データなし
+        </li>
+      </ul>
+      <div
+        className="mt-3 grid items-center gap-x-1 text-[10px] text-[var(--dim)]"
+        style={{ gridTemplateColumns: "2rem repeat(24, minmax(0, 1fr))" }}
+        aria-hidden
+      >
+        <span />
+        {[0, 6, 12, 18, 23].map((h) => (
+          <span
+            key={h}
+            style={{ gridColumn: `${h + 2} / span 1` }}
+            className="text-center"
+          >
+            {h}
+          </span>
+        ))}
+      </div>
+      <div role="list" aria-label={`${year}年の日ごとの色の帯`}>
+        {rows.map((row) => {
+          const month = Number(row.date.slice(5, 7));
+          const dayNum = Number(row.date.slice(8));
+          const showMonth = dayNum === 1;
+          const hasData = row.cells.some((c) => c !== null);
+          return (
+            <button
+              key={row.date}
+              type="button"
+              role="listitem"
+              aria-label={`${month}月${dayNum}日を開く${hasData ? "" : "（記録なし）"}`}
+              onClick={() => onOpenDay(row.date)}
+              className="grid w-full items-center gap-x-1 py-[1.5px] text-left"
+              style={{
+                gridTemplateColumns: "2rem repeat(24, minmax(0, 1fr))",
+              }}
+            >
+              <span className="pr-1 text-right text-[10px] leading-none text-[var(--dim)]">
+                {showMonth ? `${month}月` : ""}
+              </span>
+              {row.cells.map((cell, h) => (
+                <span
+                  key={h}
+                  aria-hidden
+                  className="block h-[7px] rounded-[2px]"
+                  style={{
+                    background:
+                      cell === null
+                        ? "var(--border)"
+                        : categoryColor(cell, data.categories),
+                    opacity: cell === null ? 0.35 : 0.92,
+                  }}
+                />
+              ))}
+            </button>
+          );
+        })}
+      </div>
+      <p className="mt-3 text-[11px] leading-relaxed text-[var(--dim)]">
+        1行が1日、左から0時〜23時。色はその時間をいちばん長く占めた場所です。行をタップするとその日が開きます。
+      </p>
+    </div>
+  );
+}
+
+function PlaceHistoryView({
+  placeId,
+  onBack,
+  onOpenDay,
+}: {
+  placeId: number;
+  onBack: () => void;
+  onOpenDay: (date: string) => void;
+}) {
+  const history = useQuery({
+    queryKey: ["placeHistory", placeId],
+    queryFn: () => api.getPlaceHistory({ placeId }),
+  });
+  const data: PlaceHistoryData | undefined = history.data;
+  const maxMonthMinutes = data
+    ? Math.max(1, ...data.monthly.map((m) => m.minutes))
+    : 1;
+  const latestGap = data?.visitDays[0]?.gapDays ?? null;
+  return (
+    <section aria-label="場所の履歴" className="mt-6">
+      <button
+        type="button"
+        onClick={onBack}
+        className="min-h-11 rounded-full border border-[var(--border)] bg-[var(--surface)] px-4 text-sm"
+      >
+        ← 戻る
+      </button>
+      {history.isPending && (
+        <p className="py-10 text-center text-sm text-[var(--dim)]">
+          読み込んでいます…
+        </p>
+      )}
+      {history.error && (
+        <p className="py-10 text-center text-sm text-[var(--dim)]">
+          読み込みに失敗しました。
+          <button
+            type="button"
+            onClick={() => void history.refetch()}
+            className="ml-2 underline"
+          >
+            もう一度試す
+          </button>
+        </p>
+      )}
+      {data && (
+        <>
+          <h2 className="mt-4 font-serif text-3xl leading-tight">
+            {data.place.name}
+          </h2>
+          <p className="mt-2 text-sm leading-relaxed text-[var(--dim)]">
+            滞在 {data.totalStays} 回 ・ {data.visitDays.length} 日 ・ 合計{" "}
+            {fmtMinutes(data.totalMinutes)}
+            {latestGap !== null &&
+              ` ・ 直近の再訪は${gapLabel(latestGap)}（前回から ${latestGap} 日）`}
+          </p>
+
+          {data.monthly.length > 0 && (
+            <div className="mt-6">
+              <h3 className="font-serif text-lg">月ごとの滞在時間</h3>
+              <div
+                className="mt-3 flex h-28 items-end gap-1"
+                role="img"
+                aria-label={data.monthly
+                  .map(
+                    (m) =>
+                      `${m.month.slice(0, 4)}年${Number(m.month.slice(5))}月 ${fmtMinutes(m.minutes)}`,
+                  )
+                  .join("、")}
+              >
+                {data.monthly.map((m) => (
+                  <div
+                    key={m.month}
+                    className="flex min-w-0 flex-1 flex-col items-center gap-1"
+                  >
+                    <div
+                      title={`${m.month}：${fmtMinutes(m.minutes)}`}
+                      className="w-full rounded-t-sm bg-[var(--accent)]"
+                      style={{
+                        height: `${Math.max(4, Math.round((m.minutes / maxMonthMinutes) * 84))}px`,
+                        opacity: 0.85,
+                      }}
+                    />
+                    <span className="text-[9px] leading-none text-[var(--dim)]">
+                      {Number(m.month.slice(5))}
+                    </span>
+                  </div>
+                ))}
+              </div>
+              <p className="mt-1 text-right text-[10px] text-[var(--dim)]">
+                数字は月
+              </p>
+            </div>
+          )}
+
+          {data.visitDays.length === 0 ? (
+            <div className="mt-6 rounded-[var(--radius)] border border-dashed border-[var(--border)] px-5 py-10 text-center">
+              <p className="text-sm leading-relaxed text-[var(--dim)]">
+                この場所での滞在記録はまだありません。
+              </p>
+            </div>
+          ) : (
+            <ol className="mt-6 divide-y divide-[var(--border)] rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)]">
+              {data.visitDays.map((visit) => (
+                <li key={visit.date} className="px-4 py-3">
+                  <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1">
+                    <button
+                      type="button"
+                      onClick={() => onOpenDay(visit.date)}
+                      className="min-h-8 text-left font-serif text-lg leading-snug underline-offset-4 hover:underline"
+                    >
+                      {Number(visit.date.slice(5, 7))}月
+                      {Number(visit.date.slice(8))}日
+                      <span className="ml-2 text-xs font-normal text-[var(--dim)]">
+                        {weekdayFmt.format(
+                          new Date(`${visit.date}T00:00:00+09:00`),
+                        )}
+                        曜日
+                      </span>
+                    </button>
+                    {visit.gapDays !== null && (
+                      <span className="rounded-full border border-[var(--border)] px-2 py-0.5 text-[11px] text-[var(--dim)]">
+                        {gapLabel(visit.gapDays)}（前回から {visit.gapDays} 日）
+                      </span>
+                    )}
+                  </div>
+                  <p className="mt-0.5 text-sm text-[var(--dim)]">
+                    {fmtTime(visit.firstStartAt)} 〜 {fmtTime(visit.lastEndAt)}{" "}
+                    ・ 滞在合計 {fmtMinutes(visit.minutes)}
+                    {visit.stayCount > 1 && ` ・ ${visit.stayCount}回に分けて`}
+                  </p>
+                  {visit.notes.map((note) => (
+                    <p
+                      key={note.id}
+                      className="mt-1.5 font-serif text-sm leading-relaxed"
+                    >
+                      {note.text}
+                    </p>
+                  ))}
+                  {visit.photos.length > 0 && (
+                    <div className="mt-2 flex flex-wrap gap-2">
+                      {visit.photos.map((photo) => (
+                        <a
+                          key={photo.id}
+                          href={photo.url}
+                          target="_blank"
+                          rel="noreferrer"
+                        >
+                          <img
+                            src={photo.url}
+                            alt={photo.caption ?? `${data.place.name}の写真`}
+                            loading="lazy"
+                            className="h-16 w-16 rounded-lg border border-[var(--border)] object-cover"
+                          />
+                        </a>
+                      ))}
+                    </div>
+                  )}
+                </li>
+              ))}
+            </ol>
+          )}
+        </>
+      )}
+    </section>
+  );
 }
 
 interface PlaceForMap {
@@ -441,15 +1332,28 @@ export function App() {
   const [photoNote, setPhotoNote] = useState<string | null>(null);
   const [photoBusy, setPhotoBusy] = useState(false);
   const [dayNoteText, setDayNoteText] = useState("");
+  const [dayNoteError, setDayNoteError] = useState<string | null>(null);
+  const [renameError, setRenameError] = useState<string | null>(null);
+  const [stayNoteError, setStayNoteError] = useState<string | null>(null);
   const [noteTarget, setNoteTarget] = useState<DaySegment | null>(null);
   const [stayNoteText, setStayNoteText] = useState("");
-  const [view, setView] = useState<"day" | "month" | "album">("day");
+  const [view, setView] = useState<"day" | "month" | "album" | "year">("day");
   const [albumMonth, setAlbumMonth] = useState<string | null>(null);
+  const [placeId, setPlaceId] = useState<number | null>(null);
+  const [dayDisplay, setDayDisplay] = useState<"list" | "dial">("list");
+  const [mapMode, setMapMode] = useState<"map" | "pillars">("map");
+  const [pillarsFailed, setPillarsFailed] = useState(false);
+  const [yearView, setYearView] = useState(() => Number(today.slice(0, 4)));
   const rowRefs = useRef<(HTMLElement | null)[]>([]);
 
   const day = useQuery({
     queryKey: ["day", date],
     queryFn: () => api.getDay({ date }),
+  });
+  const status = useQuery({
+    queryKey: ["status"],
+    queryFn: () => api.getStatus({}),
+    refetchInterval: 60_000,
   });
   const daysIndex = useQuery({
     queryKey: ["days"],
@@ -655,6 +1559,13 @@ export function App() {
     <div className="min-h-screen bg-[var(--bg)] text-[var(--text)]">
       <SafeAreaTopScrim backgroundColor="var(--bg)" />
       <main className="mx-auto w-full max-w-3xl px-4 pb-16">
+        {/* Capture health band */}
+        {status.data && (
+          <div className="pt-4">
+            <StatusBand status={status.data} />
+          </div>
+        )}
+
         {/* Date header */}
         <header className="pt-6">
           <p className="text-sm text-[var(--dim)]">
@@ -734,7 +1645,7 @@ export function App() {
                   <button
                     key={cell.date}
                     type="button"
-                    aria-label={`${cell.date}${info ? `（滞在${info.stayCount}件）` : ""}`}
+                    aria-label={`${cell.date}${info ? `（滞在${info.stayCount}件、${QUALITY_LABELS[info.quality]}）` : ""}`}
                     aria-current={selected ? "date" : undefined}
                     onClick={() => setDate(cell.date)}
                     className={`flex min-h-10 flex-col items-center justify-center rounded-lg text-sm ${
@@ -746,16 +1657,11 @@ export function App() {
                     }`}
                   >
                     {Number(cell.date.slice(8))}
-                    <span
-                      aria-hidden
-                      className={`mt-0.5 h-1.5 w-1.5 rounded-full ${
-                        info
-                          ? selected
-                            ? "bg-white"
-                            : "bg-[var(--accent)]"
-                          : "bg-transparent"
-                      }`}
-                    />
+                    {info ? (
+                      <QualityDot quality={info.quality} selected={selected} />
+                    ) : (
+                      <span aria-hidden className="mt-0.5 h-1.5 w-1.5 rounded-full bg-transparent" />
+                    )}
                   </button>
                 );
               })}
@@ -798,16 +1704,20 @@ export function App() {
               [
                 { key: "day", label: "日" },
                 { key: "month", label: "月のまとめ" },
+                { key: "year", label: "年の帯" },
                 { key: "album", label: "アルバム" },
               ] as const
             ).map((t) => (
               <button
                 key={t.key}
                 type="button"
-                aria-pressed={view === t.key}
-                onClick={() => setView(t.key)}
+                aria-pressed={view === t.key && placeId === null}
+                onClick={() => {
+                  setView(t.key);
+                  setPlaceId(null);
+                }}
                 className={`min-h-10 flex-1 rounded-full text-sm font-medium transition-colors ${
-                  view === t.key
+                  view === t.key && placeId === null
                     ? "bg-[var(--accent)] text-white"
                     : "text-[var(--dim)]"
                 }`}
@@ -818,7 +1728,19 @@ export function App() {
           </div>
         </nav>
 
-        {view === "month" && (
+        {placeId !== null && (
+          <PlaceHistoryView
+            placeId={placeId}
+            onBack={() => setPlaceId(null)}
+            onOpenDay={(d) => {
+              setDate(d);
+              setPlaceId(null);
+              setView("day");
+            }}
+          />
+        )}
+
+        {view === "month" && placeId === null && (
           <section aria-label="月のまとめ" className="mt-6">
             <div className="flex items-center justify-between gap-2">
               <button
@@ -998,20 +1920,33 @@ export function App() {
                                     setDate(d.date);
                                     setView("day");
                                   }}
-                                  className="flex w-full items-center justify-between px-4 py-3 text-left text-sm"
+                                  className="flex w-full items-center justify-between gap-3 px-4 py-3 text-left text-sm"
                                 >
-                                  <span className="font-medium">
-                                    {d.date.slice(5).replace("-", "/")}
-                                    <span className="ml-2 text-xs font-normal text-[var(--dim)]">
-                                      {weekdayFmt.format(
-                                        new Date(`${d.date}T00:00:00+09:00`),
+                                  <span className="flex min-w-0 items-start gap-2">
+                                    <QualityDot quality={d.quality} />
+                                    <span className="min-w-0">
+                                      <span className="block font-medium">
+                                        {d.date.slice(5).replace("-", "/")}
+                                        <span className="ml-2 text-xs font-normal text-[var(--dim)]">
+                                          {weekdayFmt.format(
+                                            new Date(
+                                              `${d.date}T00:00:00+09:00`,
+                                            ),
+                                          )}
+                                        </span>
+                                      </span>
+                                      {d.headline && (
+                                        <span className="block truncate font-serif text-sm font-normal leading-snug">
+                                          {d.headline}
+                                        </span>
                                       )}
                                     </span>
                                   </span>
-                                  <span className="text-[var(--dim)]">
+                                  <span className="shrink-0 text-[var(--dim)]">
                                     滞在{d.stayCount} ・ 移動{d.moveCount}
                                     {d.distanceM > 0 &&
                                       ` ・ ${fmtDistance(d.distanceM)}`}
+                                    {` ・ ${d.pointCount}点`}
                                   </span>
                                 </button>
                               </li>
@@ -1026,7 +1961,7 @@ export function App() {
           </section>
         )}
 
-        {view === "album" && (
+        {view === "album" && placeId === null && (
           <section aria-label="写真アルバム" className="mt-6">
             <div className="flex items-baseline justify-between gap-3">
               <h2 className="font-serif text-2xl">アルバム</h2>
@@ -1172,8 +2107,50 @@ export function App() {
           </section>
         )}
 
-        {view === "day" && (
+        {view === "year" && placeId === null && (
+          <section aria-label="年の帯" className="mt-6">
+            <div className="flex items-center justify-between gap-2">
+              <button
+                type="button"
+                aria-label="前の年"
+                onClick={() => setYearView((y) => y - 1)}
+                className="min-h-11 rounded-full border border-[var(--border)] bg-[var(--surface)] px-4 text-sm"
+              >
+                ← 前の年
+              </button>
+              <h2 className="font-serif text-2xl">{yearView}年</h2>
+              <button
+                type="button"
+                aria-label="次の年"
+                onClick={() => setYearView((y) => y + 1)}
+                className="min-h-11 rounded-full border border-[var(--border)] bg-[var(--surface)] px-4 text-sm"
+              >
+                次の年 →
+              </button>
+            </div>
+            <div className="mt-5">
+              <YearHeatmap
+                year={yearView}
+                onOpenDay={(d) => {
+                  setDate(d);
+                  setView("day");
+                }}
+              />
+            </div>
+          </section>
+        )}
+
+        {view === "day" && placeId === null && (
           <>
+        {/* Hourly capture strip */}
+        {day.data && (
+          <section aria-label="時間ごとの取得状況" className="mt-5">
+            <HourStrip hours={day.data.hours} />
+          </section>
+        )}
+
+        <YearAgoCard date={date} onOpen={(d) => setDate(d)} />
+
         {/* Day notes (一言) */}
         <section aria-label="その日の一言" className="mt-5">
           {day.data && day.data.dayNotes.length > 0 && (
@@ -1203,7 +2180,12 @@ export function App() {
             className="mt-2 flex gap-2"
             onSubmit={(e) => {
               e.preventDefault();
-              if (dayNoteText.trim()) addDayNote.mutate();
+              if (!dayNoteText.trim()) {
+                setDayNoteError("一言を入力してください。");
+                return;
+              }
+              setDayNoteError(null);
+              addDayNote.mutate();
             }}
           >
             <label htmlFor="day-note" className="sr-only">
@@ -1211,31 +2193,158 @@ export function App() {
             </label>
             <input
               id="day-note"
-              type="text"
+              {...FIELDS.addNote.text}
               value={dayNoteText}
               onChange={(e) => setDayNoteText(e.target.value)}
               placeholder="この日の一言（例：市長選を見に行った）"
-              maxLength={500}
               className="min-h-11 flex-1 rounded-full border border-[var(--border)] bg-[var(--surface)] px-4 text-sm"
             />
             <button
               type="submit"
-              disabled={!dayNoteText.trim() || addDayNote.isPending}
+              disabled={addDayNote.isPending}
               className="min-h-11 shrink-0 rounded-full border border-[var(--accent)] px-4 text-sm font-medium text-[var(--accent)] disabled:opacity-50"
             >
               一言を追加
             </button>
           </form>
+          {dayNoteError && (
+            <p role="alert" className="mt-1.5 text-xs text-[var(--accent)]">
+              {dayNoteError}
+            </p>
+          )}
         </section>
 
-        {/* Map */}
-        <div className="mt-5">
-          <DayMap
-            places={mapPlaces}
-            mapKey={mapKey}
-            getRows={() => rowRefs.current}
-          />
-        </div>
+        {/* Day display toggle: list (with map) or 24h dial */}
+        {day.data && segments.length > 0 && (
+          <div
+            className="mt-5 flex rounded-full border border-[var(--border)] bg-[var(--surface)] p-1"
+            role="group"
+            aria-label="1日の表示形式"
+          >
+            {(
+              [
+                { key: "list", label: "一覧と地図" },
+                { key: "dial", label: "文字盤" },
+              ] as const
+            ).map((t) => (
+              <button
+                key={t.key}
+                type="button"
+                aria-pressed={dayDisplay === t.key}
+                onClick={() => setDayDisplay(t.key)}
+                className={`min-h-9 flex-1 rounded-full text-xs font-medium ${
+                  dayDisplay === t.key
+                    ? "bg-[var(--accent)] text-white"
+                    : "text-[var(--dim)]"
+                }`}
+              >
+                {t.label}
+              </button>
+            ))}
+          </div>
+        )}
+
+        {/* Map / 3D stay pillars */}
+        {dayDisplay === "list" &&
+          (() => {
+          const pillarPlaces: PillarPlace[] = (
+            namedPlaces.data?.places ?? []
+          )
+            .filter((p) => p.totalMinutes > 0)
+            .map((p) => ({
+              id: p.id,
+              name: p.name,
+              lat: p.lat,
+              lng: p.lng,
+              totalMinutes: p.totalMinutes,
+              visitCount: p.visitDays,
+            }));
+          const showToggle = mapPlaces.length > 0 || pillarPlaces.length > 0;
+          return (
+            <div className="mt-5">
+              {showToggle && (
+                <div
+                  className="mb-2 flex rounded-full border border-[var(--border)] bg-[var(--surface)] p-1"
+                  role="group"
+                  aria-label="地図表示の切り替え"
+                >
+                  {(
+                    [
+                      { key: "map", label: "地図" },
+                      { key: "pillars", label: "滞在の柱（3D）" },
+                    ] as const
+                  ).map((t) => (
+                    <button
+                      key={t.key}
+                      type="button"
+                      aria-pressed={mapMode === t.key}
+                      onClick={() => setMapMode(t.key)}
+                      className={`min-h-9 flex-1 rounded-full text-xs font-medium ${
+                        mapMode === t.key
+                          ? "bg-[var(--accent)] text-white"
+                          : "text-[var(--dim)]"
+                      }`}
+                    >
+                      {t.label}
+                    </button>
+                  ))}
+                </div>
+              )}
+              {mapMode === "pillars" ? (
+                pillarsFailed ? (
+                  <div className="rounded-[var(--radius)] border border-dashed border-[var(--border)] px-5 py-8 text-center">
+                    <p className="text-sm leading-relaxed text-[var(--dim)]">
+                      この端末では3D表示が使えませんでした。
+                    </p>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setPillarsFailed(false);
+                        setMapMode("map");
+                      }}
+                      className="mt-3 min-h-10 rounded-full border border-[var(--accent)] px-4 text-sm font-medium text-[var(--accent)]"
+                    >
+                      2D地図に戻る
+                    </button>
+                  </div>
+                ) : pillarPlaces.length === 0 ? (
+                  <div className="rounded-[var(--radius)] border border-dashed border-[var(--border)] px-5 py-8 text-center">
+                    <p className="text-sm leading-relaxed text-[var(--dim)]">
+                      名前つきの場所に滞在記録が貯まると、ここに滞在時間の柱が立ちます。
+                    </p>
+                  </div>
+                ) : (
+                  <>
+                    <StayPillars3D
+                      places={pillarPlaces}
+                      onFallback={() => setPillarsFailed(true)}
+                    />
+                    <ul className="mt-2 flex flex-wrap gap-x-4 gap-y-1">
+                      {pillarPlaces.map((p) => (
+                        <li
+                          key={p.id}
+                          className="text-xs text-[var(--dim)]"
+                        >
+                          {p.name}：{fmtMinutes(p.totalMinutes)}（
+                          {p.visitCount}日）
+                        </li>
+                      ))}
+                    </ul>
+                    <p className="mt-1 text-[11px] text-[var(--dim)]">
+                      柱の高さは全期間の滞在時間、位置は実際の座標関係です。軌跡の線は引いていません。ドラッグで回転できます。
+                    </p>
+                  </>
+                )
+              ) : (
+                <DayMap
+                  places={mapPlaces}
+                  mapKey={mapKey}
+                  getRows={() => rowRefs.current}
+                />
+              )}
+            </div>
+          );
+        })()}
 
         {/* Timeline */}
         <section aria-label="その日のタイムライン" className="mt-6">
@@ -1271,7 +2380,12 @@ export function App() {
               </p>
             </div>
           )}
-          {day.data && segments.length > 0 && (
+          {day.data && segments.length > 0 && dayDisplay === "dial" && (
+            <div className="mt-1">
+              <DayDial day={day.data} date={date} />
+            </div>
+          )}
+          {day.data && segments.length > 0 && dayDisplay === "list" && (
             <ol className="relative ml-3 border-l-2 border-[var(--border)]">
               {segments.map((seg) => {
                 const stayIndex =
@@ -1346,7 +2460,12 @@ export function App() {
                             className="mt-3 rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] p-3"
                             onSubmit={(e) => {
                               e.preventDefault();
-                              if (renameText.trim()) rename.mutate();
+                              if (!renameText.trim()) {
+                                setRenameError("名前を入力してください。");
+                                return;
+                              }
+                              setRenameError(null);
+                              rename.mutate();
                             }}
                           >
                             <label
@@ -1357,12 +2476,20 @@ export function App() {
                             </label>
                             <input
                               id="stay-name"
-                              type="text"
+                              {...FIELDS.renameStay.name}
                               value={renameText}
                               onChange={(e) => setRenameText(e.target.value)}
                               placeholder="例：自宅、実家、行きつけの店"
                               className="mt-2 w-full rounded-lg border border-[var(--border)] bg-[var(--bg)] px-3 py-2 text-base"
                             />
+                            {renameError && (
+                              <p
+                                role="alert"
+                                className="mt-1.5 text-xs text-[var(--accent)]"
+                              >
+                                {renameError}
+                              </p>
+                            )}
                             <label className="mt-3 flex min-h-9 items-center gap-2 text-sm">
                               <input
                                 type="checkbox"
@@ -1377,14 +2504,17 @@ export function App() {
                             <div className="mt-3 flex gap-2">
                               <button
                                 type="submit"
-                                disabled={!renameText.trim() || rename.isPending}
+                                disabled={rename.isPending}
                                 className="min-h-10 rounded-full bg-[var(--accent)] px-4 text-sm font-medium text-white disabled:opacity-50"
                               >
                                 保存する
                               </button>
                               <button
                                 type="button"
-                                onClick={() => setRenaming(null)}
+                                onClick={() => {
+                                  setRenaming(null);
+                                  setRenameError(null);
+                                }}
                                 className="min-h-10 rounded-full border border-[var(--border)] px-4 text-sm"
                               >
                                 やめる
@@ -1397,6 +2527,7 @@ export function App() {
                             onClick={() => {
                               setRenaming(seg);
                               setRenameText(seg.placeName ?? "");
+                              setRenameError(null);
                             }}
                             className="mt-2 min-h-9 rounded-full border border-[var(--border)] bg-[var(--surface)] px-3 text-xs text-[var(--dim)]"
                           >
@@ -1459,6 +2590,7 @@ export function App() {
                                 noteTarget?.id === seg.id ? null : seg,
                               );
                               setStayNoteText("");
+                              setStayNoteError(null);
                             }}
                             className="min-h-9 rounded-full border border-[var(--border)] bg-[var(--surface)] px-3 text-xs text-[var(--dim)]"
                           >
@@ -1467,37 +2599,49 @@ export function App() {
                         </div>
                         {noteTarget?.id === seg.id && (
                           <form
-                            className="mt-2 flex gap-2"
+                            className="mt-2"
                             onSubmit={(e) => {
                               e.preventDefault();
-                              if (stayNoteText.trim()) addStayNote.mutate();
+                              if (!stayNoteText.trim()) {
+                                setStayNoteError("一言を入力してください。");
+                                return;
+                              }
+                              setStayNoteError(null);
+                              addStayNote.mutate();
                             }}
                           >
-                            <label
-                              htmlFor={`stay-note-${seg.id}`}
-                              className="sr-only"
-                            >
-                              この滞在への一言
-                            </label>
-                            <input
-                              id={`stay-note-${seg.id}`}
-                              type="text"
-                              value={stayNoteText}
-                              onChange={(e) => setStayNoteText(e.target.value)}
-                              placeholder="この場所での一言"
-                              maxLength={500}
-                              autoFocus
-                              className="min-h-10 flex-1 rounded-full border border-[var(--border)] bg-[var(--surface)] px-3 text-sm"
-                            />
-                            <button
-                              type="submit"
-                              disabled={
-                                !stayNoteText.trim() || addStayNote.isPending
-                              }
-                              className="min-h-10 shrink-0 rounded-full bg-[var(--accent)] px-4 text-sm font-medium text-white disabled:opacity-50"
-                            >
-                              保存
-                            </button>
+                            <div className="flex gap-2">
+                              <label
+                                htmlFor={`stay-note-${seg.id}`}
+                                className="sr-only"
+                              >
+                                この滞在への一言
+                              </label>
+                              <input
+                                id={`stay-note-${seg.id}`}
+                                {...FIELDS.addNote.text}
+                                value={stayNoteText}
+                                onChange={(e) => setStayNoteText(e.target.value)}
+                                placeholder="この場所での一言"
+                                autoFocus
+                                className="min-h-10 flex-1 rounded-full border border-[var(--border)] bg-[var(--surface)] px-3 text-sm"
+                              />
+                              <button
+                                type="submit"
+                                disabled={addStayNote.isPending}
+                                className="min-h-10 shrink-0 rounded-full bg-[var(--accent)] px-4 text-sm font-medium text-white disabled:opacity-50"
+                              >
+                                保存
+                              </button>
+                            </div>
+                            {stayNoteError && (
+                              <p
+                                role="alert"
+                                className="mt-1.5 text-xs text-[var(--accent)]"
+                              >
+                                {stayNoteError}
+                              </p>
+                            )}
                           </form>
                         )}
                       </div>
@@ -1573,13 +2717,25 @@ export function App() {
                   key={place.id}
                   className="flex items-center justify-between gap-3 px-4 py-3"
                 >
-                  <div>
+                  <button
+                    type="button"
+                    onClick={() => setPlaceId(place.id)}
+                    aria-label={`${place.name}の履歴を開く`}
+                    className="min-w-0 flex-1 text-left"
+                  >
                     <p className="text-base font-medium">{place.name}</p>
-                    <p className="text-xs text-[var(--dim)]">
+                    <p className="text-xs leading-relaxed text-[var(--dim)]">
+                      {place.visitDays > 0
+                        ? `滞在合計 ${fmtMinutes(place.totalMinutes)} ・ ${place.visitDays} 日${
+                            place.lastDate
+                              ? ` ・ 最終 ${place.lastDate.slice(5).replace("-", "/")}`
+                              : ""
+                          } ・ `
+                        : ""}
                       {place.lat.toFixed(4)}, {place.lng.toFixed(4)} ・ 半径{" "}
                       {Math.round(place.radiusM)} m以内をこの名前で表示
                     </p>
-                  </div>
+                  </button>
                   <button
                     type="button"
                     aria-label={`${place.name}の登録を削除`}

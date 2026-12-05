@@ -87,3 +87,36 @@
   background: rgba(179, 64, 42, 0.08);
   border-radius: 8px;
 }
+
+/* Capture-health band at the top of the page: quiet when capture is
+   healthy, amber when the last fix is over 2 hours old, red when it is
+   over 6 hours old or captures keep failing. */
+.status-band {
+  background: var(--surface);
+  border-color: var(--border);
+}
+.status-band--warn {
+  background: rgba(217, 164, 32, 0.14);
+  border-color: rgba(180, 130, 20, 0.55);
+}
+.status-band--danger {
+  background: rgba(179, 64, 42, 0.12);
+  border-color: var(--accent);
+}
+
+/* Per-day capture-quality dots (calendar cells and the monthly list). */
+.qdot--complete {
+  background: #3d9970;
+}
+.qdot--partial {
+  background: #d9a441;
+}
+.qdot--missing {
+  background: #c0452f;
+}
+.qdot--backfilled {
+  background: #7d8ea3;
+}
+.qdot--selected {
+  box-shadow: 0 0 0 1.5px #fff;
+}

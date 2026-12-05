@@ -83,6 +83,24 @@ export const notes = sqliteTable("notes", {
   createdAt: integer("created_at").notNull(),
 });
 
+// captureAttempts: one row per hourly capture attempt, separate from the
+// points themselves, so a silent stall (job "succeeds" but no point ever
+// lands) is visible. result: ok = a point was saved; no_location = the
+// phone could not produce a fix; stale = the fix was an old cached one;
+// error = the attempt itself failed. pointAt/accuracyM describe the fix
+// when there was one.
+export const captureAttempts = sqliteTable("capture_attempts", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  attemptedAt: integer("attempted_at").notNull(), // epoch ms
+  result: text("result", {
+    enum: ["ok", "no_location", "stale", "error"],
+  }).notNull(),
+  pointAt: integer("point_at"), // epoch ms of the fix, when any
+  accuracyM: real("accuracy_m"),
+  error: text("error"),
+  createdAt: integer("created_at").notNull(),
+});
+
 export const imports = sqliteTable("imports", {
   id: integer("id").primaryKey({ autoIncrement: true }),
   fileName: text("file_name").notNull(),

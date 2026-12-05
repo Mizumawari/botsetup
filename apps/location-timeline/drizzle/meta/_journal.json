@@ -29,6 +29,13 @@
       "when": 1794659789150,
       "tag": "0004_add_notes_table",
       "breakpoints": true
+    },
+    {
+      "idx": 4,
+      "version": "6",
+      "when": 1796457743674,
+      "tag": "0005_add_capture_attempts_table",
+      "breakpoints": true
     }
   ]
 }
