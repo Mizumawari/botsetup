@@ -26,7 +26,7 @@ requests/                  … 依頼ファイル（REQ-*）
 inbox/                     … Bot からの返却（RES-*）
 outbox/                    … 検証済みの返却
 state/                     … 機械可読な台帳（bots.json / requests.json、利用量ログ）
-dashboard/                 … 状態を可視化するダッシュボード
+dashboard/                 … 状態を可視化するダッシュボード（旧静的版。現行の可視化は Bot オフィス（Web アプリ）側で、巡回が状態を同期する）
 tools/                     … 台帳の整合チェック、依頼の claim 手続き
 docs/                      … 管理体制、自律運用、ダッシュボード仕様、承認センター、判定レイヤー
 ```
