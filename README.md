@@ -35,6 +35,7 @@ Bot が増えると、知識と文脈が各 Bot の中に閉じて、同じ説�
 - 他のアプリケーションへの適応のしかた（原則／型／中身の切り分けと適応手順、「作る前に探す」導入前チェック）は [docs/adaptation.md](docs/adaptation.md) にあります
 - 単一システムの内部で複数のワーカーが動く構成への考慮（委譲の型、内部と外部の使い分け）は [docs/internal-multi-agent.md](docs/internal-multi-agent.md) にあります
 - エージェント自身の運用を改善対象にする型（改善ログと効果測定の閉ループ、較正指標、資産の棚卸しと退役、定期ジョブの暴走ガード、スキル化の検証ゲート）は [docs/improvement-loop.md](docs/improvement-loop.md) にあります
+- 常駐 VM の実行環境の癖と対策（ホームディレクトリだけが永続、プロキシ経由のみの出口と TLS 傍受、Bot CLI のヘッドレス実行の癖、Git over SSH の形）は [docs/environment.md](docs/environment.md) にあります
 
 どちらの設計も、単一の AI だけでも読み替えて使えます（各ドキュメント内の「単一の AI だけで使う場合」を参照）。
 
