@@ -36,6 +36,8 @@ Bot が増えると、知識と文脈が各 Bot の中に閉じて、同じ説�
 - 単一システムの内部で複数のワーカーが動く構成への考慮（委譲の型、内部と外部の使い分け）は [docs/internal-multi-agent.md](docs/internal-multi-agent.md) にあります
 - エージェント自身の運用を改善対象にする型（改善ログと効果測定の閉ループ、較正指標、資産の棚卸しと退役、定期ジョブの暴走ガード、スキル化の検証ゲート）は [docs/improvement-loop.md](docs/improvement-loop.md) にあります
 - 常駐 VM の実行環境の癖と対策（ホームディレクトリだけが永続、プロキシ経由のみの出口と TLS 傍受、Bot CLI のヘッドレス実行の癖、Git over SSH の形）は [docs/environment.md](docs/environment.md) にあります
+- 実運用で有効性が実証されたプロンプトとプロトコル（起動時の差分巡回、独立評価・反証手順、9段階追跡、探索前 MDE・スケール正規化チェック）は [docs/effective-prompts.md](docs/effective-prompts.md) にあります
+- システム基盤・プログラム・効率化の実装パターン集（コンテキスト削減、systemd/サブプロセス/認証の堅牢化、二段階同期の罠、テストと本番スキーマ乖離の防止）は [docs/efficiency-and-patterns.md](docs/efficiency-and-patterns.md) にあります
 
 どちらの設計も、単一の AI だけでも読み替えて使えます（各ドキュメント内の「単一の AI だけで使う場合」を参照）。
 
@@ -47,6 +49,7 @@ Bot が増えると、知識と文脈が各 Bot の中に閉じて、同じ説�
 
 前提知識なしで回し始められるよう、コピーして使える雛形を [templates/](templates/) に置いてあります。
 
+- [templates/AGENTS.md](templates/AGENTS.md)：新しいリポジトリにそのまま置ける起動時差分巡回・安全境界・独立検証テンプレート
 - [templates/REQUEST.md](templates/REQUEST.md)：依頼ファイルの雛形（目的・入力・出力形式・禁止事項）
 - [templates/RESULT.md](templates/RESULT.md)：返却ファイルの雛形（結論・詳細・不明／未確認）
 - [templates/BRAIN.md](templates/BRAIN.md)：共有ブレインの「地図」の雛形
